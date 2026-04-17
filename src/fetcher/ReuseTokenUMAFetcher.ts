@@ -10,11 +10,13 @@ export class ReuseTokenUMAFetcher {
     private readonly umaFetcher: UserManagedAccessFetcher;
     private readonly tokenManagerService: TokenManagerService;
     private readonly claim: Claim;
+    private readonly benchmarkMode: boolean;
 
     constructor(claim: Claim) {
         this.claim = claim;
         this.umaFetcher = new UserManagedAccessFetcher(claim);
         this.tokenManagerService = TokenManagerService.getInstance();
+        this.benchmarkMode = ['1', 'true', 'yes', 'on'].includes((process.env.REPLAYER_UMA_BENCHMARK_MODE || 'false').toLowerCase());
     }
 
     public async fetch(url: string, init: RequestInit = {}): Promise<Response> {
@@ -59,6 +61,9 @@ export class ReuseTokenUMAFetcher {
 
         console.log(`[Fetcher] Tokenless request response status: ${noTokenResponse.status}`);
         if (noTokenResponse.ok) {
+            if (this.benchmarkMode) {
+                throw new Error(`[Fetcher] Benchmark guard: ${url} returned ${noTokenResponse.status} without UMA challenge. Refusing public endpoint in benchmark mode.`);
+            }
             console.log(`[Fetcher] No token required for ${url}`);
             return noTokenResponse;
         }

@@ -57,7 +57,7 @@ export class PublishObservations {
         this.stream_consumer = new StreamConsumer(this.store);
         this.tree_path = tree_path;
         this.uma_fetcher = new ReuseTokenUMAFetcher({
-            token: "http://n063-04b.wall2.ilabt.iminds.be/replayer#me",
+            token: "http://localhost:3000/alice/profile/card#me",
             token_format: 'urn:solidlab:uma:claims:formats:webid'
         })
         this.observation_pointer = 0;
@@ -395,6 +395,7 @@ export class PublishObservations {
             }
         }
     }
+
 
     public async authorizeFetch(containers_to_publish: string[]) {
         await Promise.all(
