@@ -1,12 +1,20 @@
 {
-  "locations": [
-        "http://localhost:3000/alice/acc-x/",
-        "http://localhost:3000/alice/acc-y/",
-        "http://localhost:3000/alice/acc-z/"
-    ],
+  "streams": [
+    {
+      "location": "http://localhost:3000/alice/acc-x/",
+      "file_location": "/Users/kushbisen/Code/PANDA Platform/dahcc-benchmark-dataset/accelerometer-3minute/acc-x.nt"
+    },
+    {
+      "location": "http://localhost:3000/alice/acc-y/",
+      "file_location": "/Users/kushbisen/Code/PANDA Platform/dahcc-benchmark-dataset/accelerometer-3minute/acc-y.nt"
+    },
+    {
+      "location": "http://localhost:3000/alice/acc-z/",
+      "file_location": "/Users/kushbisen/Code/PANDA Platform/dahcc-benchmark-dataset/accelerometer-3minute/acc-z.nt"
+    }
+  ],
     "frequency_event": 4,
     "frequency_buffer": 4,
-    "file_location": "/Users/kushbisen/Code/PANDA Platform/dahcc-benchmark-dataset/accelerometer-3minute/4Hz.nt",
     "is_ldes": false,
     "tree_path": "https://saref.etsi.org/core/hasTimestamp"
 }

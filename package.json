@@ -16,6 +16,7 @@
     "license": "ISC",
     "devDependencies": {
         "@rdfjs/parser-n3": "^2.0.2",
+        "@types/jest": "^30.0.0",
         "@types/n3": "^1.16.4",
         "@typescript-eslint/parser": "^6.21.0",
         "eslint": "^8.56.0",

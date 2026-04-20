@@ -16,14 +16,20 @@ Now, navigate to the `src/config` folder and update the `config.json` file with 
 
 ```json
 {
-    "ldes_location": "insert_location_here",
-    "frequency": 4,
-    "file_location": "insert_file_location_here",
+    "streams": [
+        {
+            "location": "insert_location_here",
+            "file_location": "insert_file_location_here"
+        }
+    ],
+    "frequency_event": 4,
+    "frequency_buffer": 4,
     "is_ldes": true,
+    "tree_path": "https://saref.etsi.org/core/hasTimestamp"
 }
 ```
 
-If the `is_ldes` parameter is set to `true`, the `ldes_location` parameter should be the location of the LDES. The replayer will itself extract the inbox of the LDES stream.  If the `is_ldes` parameter is set to `false`, the `ldes_location` parameter should be the location of the LDP container.
+If the `is_ldes` parameter is set to `true`, each stream `location` should point to an LDES stream URL and the replayer resolves its inbox per stream target. If `is_ldes` is `false`, each stream `location` is used directly as the LDP container.
 
 Now, build the project using the following command:
 

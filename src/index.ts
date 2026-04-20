@@ -1,13 +1,15 @@
 import * as json_props from './config/config.json';
-import { PublishObservations } from './publishing/PublishObservations';
+import { parseReplayConfig } from './config/loadConfig';
+import { ReplayOrchestrator } from './publishing/ReplayOrchestrator';
 import * as fs from 'fs';
 
 /**
  * Starts the replay of observations.
  */
 async function main() {
-    const publish_observations = new PublishObservations(json_props.locations, json_props.file_location, json_props.frequency_event, json_props.frequency_buffer, json_props.is_ldes, json_props.tree_path);
-    await publish_observations.replay_observations();
+    const config = parseReplayConfig(json_props);
+    const replayOrchestrator = new ReplayOrchestrator(config);
+    await replayOrchestrator.replay_observations();
 }
 
 main().then(() => {

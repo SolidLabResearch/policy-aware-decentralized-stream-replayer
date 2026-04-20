@@ -1,139 +1,112 @@
 import { LDESinLDP, LDPCommunication, storeToString } from '@treecg/versionawareldesinldp';
 import * as fs from 'fs';
 const N3 = require('n3');
-import { UserManagedAccessFetcher } from '../fetcher/UserManagedAccessFetcher';
 import axios from 'axios';
 import { StreamConsumer } from './StreamConsumer';
-import { create_ldp_container, update_latest_inbox } from '../Util';
 import { TokenManagerService } from '../service/TokenManagerService';
 import { ReuseTokenUMAFetcher } from '../fetcher/ReuseTokenUMAFetcher';
-const parser = new N3.Parser();
+import { StreamConfig } from '../config/types';
 const { DataFactory } = N3;
 const { namedNode, literal } = DataFactory;
+const parser = new N3.Parser();
 
 interface QueueItem {
+    stream_location: string;
     container: string;
     data: string;
     headers: Headers;
 }
 
+interface FetcherLike {
+    fetch: (url: string, options: RequestInit) => Promise<{ status: number }>;
+    preAuthorize: (url: string) => Promise<unknown>;
+}
+
+interface PublishObservationsDependencies {
+    umaFetcher?: FetcherLike;
+    inboxResolver?: (ldesLocation: string, treePath: string) => Promise<string>;
+}
+
 /**
- * The PublishObservations class is a class that is used to publish observations to an LDES stream.
+ * Handles replay for a single stream (one location + one source file).
  */
 export class PublishObservations {
-    public ldes_locations: string[];
-    public file_location: string;
-    public uma_fetcher: ReuseTokenUMAFetcher;
-    public frequency: number;
-    public frequency_buffer: number;
-    private token_manager_service: TokenManagerService;
-    private communication: LDPCommunication;
-    private store: any;
+    public readonly stream: StreamConfig;
+    public readonly file_location: string;
+    public readonly uma_fetcher: FetcherLike;
+    public readonly frequency: number;
+    public readonly frequency_buffer: number;
+    private readonly token_manager_service: TokenManagerService;
+    private readonly communication: LDPCommunication;
+    private readonly store: any;
+    private readonly stream_consumer: StreamConsumer;
+    private readonly tree_path: string;
+    private readonly is_ldes: boolean;
+    private readonly initializePromise: Promise<void>;
+    private readonly inboxResolver: (ldesLocation: string, treePath: string) => Promise<string>;
+    private container_to_publish: string;
     private sort_subject_length: number;
-    private stream_consumer: StreamConsumer;
-    private initializePromise: Promise<void>;
     private observation_pointer: number;
-    private containers_to_publish: string[];
-    private time_start_replay: number;
-    private tree_path: string;
-    private is_ldes: boolean;
     private number_of_post: number;
     private queue: QueueItem[] = [];
-    private intervalId: NodeJS.Timeout | null = null;
-    private sorted_observation_subjects!: string[] // This is a string array that will be populated with the sorted observation subjects from the dataset.
+    private sorted_observation_subjects!: string[];
+    private isProcessingQueue: boolean = false;
 
-    /**
-     * Constructor for the PublishObservations class.
-     * @param {string} ldes_location - The location of the LDES stream.
-     * @param {string} file_location - The location of the file.
-     * @param {number} frequency - The frequency of the replay.
-     * @param {boolean} is_ldes - A boolean that indicates if the stream is an LDES stream.
-     */
-    constructor(ldes_locations: string[], file_location: string, frequency: number, frequency_buffer: number, is_ldes: boolean, tree_path: string) {
-        this.ldes_locations = ldes_locations;
-        this.store = new N3.Store();
-        this.file_location = file_location;
-        this.number_of_post = 0;
-        this.stream_consumer = new StreamConsumer(this.store);
-        this.tree_path = tree_path;
-        this.uma_fetcher = new ReuseTokenUMAFetcher({
-            token: "http://localhost:3000/alice/profile/card#me",
-            token_format: 'urn:solidlab:uma:claims:formats:webid'
-        })
-        this.observation_pointer = 0;
-        this.containers_to_publish = [];
-        this.is_ldes = is_ldes;
-        this.sort_subject_length = 0;
-        this.frequency_buffer = frequency_buffer;
-        this.time_start_replay = Date.now();
-        this.communication = new LDPCommunication();
+    constructor(
+        stream: StreamConfig,
+        frequency: number,
+        frequency_buffer: number,
+        is_ldes: boolean,
+        tree_path: string,
+        dependencies?: PublishObservationsDependencies
+    ) {
+        this.stream = stream;
+        this.file_location = stream.file_location;
         this.frequency = frequency;
-        this.initializePromise = this.initialize();
+        this.frequency_buffer = frequency_buffer;
+        this.is_ldes = is_ldes;
+        this.tree_path = tree_path;
+        this.store = new N3.Store();
+        this.stream_consumer = new StreamConsumer(this.store);
+        this.observation_pointer = 0;
+        this.sort_subject_length = 0;
+        this.number_of_post = 0;
+        this.container_to_publish = stream.location;
+        this.communication = new LDPCommunication();
         this.token_manager_service = TokenManagerService.getInstance();
+        this.uma_fetcher = dependencies?.umaFetcher ?? new ReuseTokenUMAFetcher({
+            token: 'http://localhost:3000/alice/profile/card#me',
+            token_format: 'urn:solidlab:uma:claims:formats:webid'
+        });
+        this.inboxResolver = dependencies?.inboxResolver ?? this.resolveLdesInbox.bind(this);
+        this.initializePromise = this.initialize();
     }
 
-    /**
-     * Initializes the class by loading the dataset and sorting the observations of PublishObservations.
-     * @returns {Promise<void>} - A promise that resolves when the initialization is done.
-     */
     public async initialize() {
-        let time_before_authorization = Date.now();
-        console.log(`The time before authorization is ${time_before_authorization}`);
-        await this.authorizeFetch(this.ldes_locations);
-        let time_after_authorization = Date.now();
-        console.log(`The time after authorization is ${time_after_authorization}`);
-        console.log(`The time for authorization is ${time_after_authorization - time_before_authorization}`);
+        await this.authorizeFetch(this.stream.location);
+        await this.load_dataset(this.file_location);
 
-        try {
-            const store: typeof N3.Store = await this.load_dataset(this.file_location);
+        if (this.is_ldes) {
+            this.container_to_publish = await this.inboxResolver(this.stream.location, this.tree_path);
+        } else {
+            this.container_to_publish = this.stream.location;
+        }
 
-            for (const ldes_location of this.ldes_locations) {
-                if (this.is_ldes) {
-                    let ldes_stream = new LDESinLDP(ldes_location, new LDPCommunication());
-                    await ldes_stream.initialise({
-                        treePath: this.tree_path,
-                    });
-                    let inbox = await this.get_inbox(ldes_location);
-                    console.log(`The inbox for ${ldes_location} is ${inbox}`);
-                    this.containers_to_publish.push(inbox);
-                }
-                else {
-                    this.containers_to_publish.push(ldes_location);
-                }
-            }
-            const sorted_observation_subjects = await this.sort_observations(store);
-            this.sorted_observation_subjects = sorted_observation_subjects;
-            return; // This is a promise that resolves when the initialization is done.
-        }
-        catch (error) {
-            console.error(error);
-            throw error;
-        }
+        this.sorted_observation_subjects = await this.sort_observations(this.store);
     }
 
-    /**
-     * Loads the dataset from a file into the memory store.
-     * @param {string} file_location - The location of the file.
-     * @returns {Promise<typeof N3.Store>} - A promise that resolves when the dataset has been loaded.
-     */
-    async load_dataset(file_location: string): Promise<typeof N3.Store> {
-        return new Promise((resolve, reject) => {
+    async load_dataset(file_location: string): Promise<void> {
+        await new Promise<void>((resolve, reject) => {
             const stream_parser = new N3.StreamParser();
             const rdf_stream = fs.createReadStream(file_location);
             rdf_stream.pipe(stream_parser);
             stream_parser.pipe(this.stream_consumer.get_writer());
-            stream_parser.on('error', reject);
-            stream_parser.on('end', () => {
-                resolve(this.store);
-            });
+            rdf_stream.on('error', (error) => reject(new Error(`Unable to read dataset at "${file_location}": ${error.message}`)));
+            stream_parser.on('error', (error: Error) => reject(new Error(`Unable to parse dataset at "${file_location}": ${error.message}`)));
+            stream_parser.on('end', () => resolve());
         });
     }
 
-    /**
-     * Sorts the observations.
-     * @param {any} store - The store to use.
-     * @returns {Promise<string[]>} - A promise that resolves when the observations have been sorted.
-     */
     async sort_observations(store: any) {
         const temporary_array = [];
         for (const quad of store.match(null, 'https://saref.etsi.org/core/measurementMadeBy', null)) {
@@ -149,109 +122,108 @@ export class PublishObservations {
         return sorted_observation_subjects;
     }
 
-    /**
-     * Publishes one observation to the LDES stream.
-     * @returns {Promise<void>} - A promise that resolves when the observation has been published.
-     */
     async publish_one_observation() {
-        if (this.number_of_post > this.sort_subject_length * this.containers_to_publish.length) {
-            console.log('All observations have been published.');
-            process.exit();
+        if (this.observation_pointer >= this.sort_subject_length) {
+            return;
         }
-        else {
-            try {
-                if (this.sorted_observation_subjects[this.observation_pointer]) {
-                    const observation = JSON.stringify(this.sorted_observation_subjects[this.observation_pointer]);
-                    const observation_object = JSON.parse(observation);
-                    this.store.removeQuads(this.store.getQuads(namedNode(observation_object), namedNode('https://saref.etsi.org/core/hasTimestamp'), null, null));
-                    const time_now = new Date().toISOString();
-                    this.store.addQuad(namedNode(observation_object), namedNode('https://saref.etsi.org/core/hasTimestamp'), literal(time_now));
-                    const store_observation = new N3.Store(this.store.getQuads(namedNode(observation_object), null, null, null));
-                    const store_observation_string = storeToString(store_observation);
-                    if (this.observation_pointer <= this.sort_subject_length) {
-                        if (store_observation_string !== '' && store_observation_string !== undefined && store_observation_string !== null) {
-                            for (let container of this.containers_to_publish) {
-                                const headers: Headers = new Headers({
-                                    timeout: '10000',
-                                    'Content-Type': 'text/turtle',
-                                    'Authorization': `Bearer ${this.token_manager_service.getAccessToken(container)}`,
-                                });
-                                let queue_object = {
-                                    container: container,
-                                    data: store_observation_string,
-                                    headers: headers
-                                };
-                                this.queue.push(queue_object);
-                                console.log(`Added to queue: ${container} and queue length is ${this.queue.length}`);
-                            }
-                        }
-                    }
-                    this.observation_pointer++;
-                    console.log(`Published observation ${this.observation_pointer} in time ${Date.now() - this.time_start_replay}`);
-                    if (this.number_of_post === this.sort_subject_length * this.containers_to_publish.length) {
-                        console.log(`All observations have been published in time ${Date.now() - this.time_start_replay}`);
-                        process.exit();
-                    }
-                } else {
-                }
-            } catch (error) {
-                console.log(error);
-            }
 
+        const currentSubject = this.sorted_observation_subjects[this.observation_pointer];
+        if (!currentSubject) {
+            return;
         }
+
+        const observation = JSON.stringify(currentSubject);
+        const observation_object = JSON.parse(observation);
+        this.store.removeQuads(this.store.getQuads(namedNode(observation_object), namedNode('https://saref.etsi.org/core/hasTimestamp'), null, null));
+        const time_now = new Date().toISOString();
+        this.store.addQuad(namedNode(observation_object), namedNode('https://saref.etsi.org/core/hasTimestamp'), literal(time_now));
+        const store_observation = new N3.Store(this.store.getQuads(namedNode(observation_object), null, null, null));
+        const store_observation_string = storeToString(store_observation);
+
+        if (store_observation_string) {
+            const headers: Headers = new Headers({
+                timeout: '10000',
+                'Content-Type': 'text/turtle',
+                'Authorization': `Bearer ${this.token_manager_service.getAccessToken(this.container_to_publish).access_token ?? ''}`,
+            });
+            const queue_object: QueueItem = {
+                stream_location: this.stream.location,
+                container: this.container_to_publish,
+                data: store_observation_string,
+                headers
+            };
+            this.queue.push(queue_object);
+        }
+
+        this.observation_pointer++;
     }
 
-
-    private async process_queue() {
-        if (this.queue.length > 0) {
-            const items_to_publish = this.queue.splice(0, this.containers_to_publish.length);
-            console.log(`The items to publish are: ${items_to_publish.length}`);
-            for (const item of items_to_publish) {
-                if (item) {
-                    try {
-                        await this.post_with_retry(item.container, item.data, item.headers, 3, 1000);
-                    }
-                    catch (error) {
-                        console.log(`Failed to post to ${item.container}: ${error}`);
-                    }
-
-                }
-            }
+    public async process_queue_once() {
+        if (this.isProcessingQueue) {
+            return;
         }
-    }
-
-    /**
-     * Replays the observations.
-     * @returns {Promise<void>} - A promise that resolves when the observations have been replayed.
-     */
-    async replay_observations() {
-        await this.initializePromise;
-        if (this.store) {
-            if (this.observation_pointer < this.sorted_observation_subjects.length) {
-                this.intervalId = setInterval(() => {
-                    this.process_queue();
-                }, 1000 / this.frequency);
-
-                setInterval(() => {
-                    this.publish_one_observation();
-                }, 1000 / this.frequency_buffer);
-            }
-            else {
-                console.log('No observations to replay');
+        if (this.queue.length === 0) {
+            return;
+        }
+        this.isProcessingQueue = true;
+        try {
+            const item = this.queue.shift();
+            if (!item) {
                 return;
             }
-        }
-        else {
-            console.error('The store is not defined.');
+            this.assertQueueItemInvariant(item);
+            await this.post_with_retry(item.container, item.data, item.headers, 3, 1000);
+        } finally {
+            this.isProcessingQueue = false;
         }
     }
 
-    /**
-     * Merge sort function.
-     * @param {string[]} array - The array to sort.
-     * @param {any} store - The store to use.
-     * @returns {string[]} - The sorted array.
-     */
+    public isComplete(): boolean {
+        return this.number_of_post >= this.sort_subject_length;
+    }
+
+    public getQueueSnapshot(): QueueItem[] {
+        return [...this.queue];
+    }
+
+    public getContainerToPublish(): string {
+        return this.container_to_publish;
+    }
+
+    async replay_observations() {
+        await this.initializePromise;
+
+        if (this.sort_subject_length === 0) {
+            return;
+        }
+
+        return new Promise<void>((resolve, reject) => {
+            let producerError: Error | null = null;
+            const processInterval = setInterval(() => {
+                this.process_queue_once().catch((error) => {
+                    producerError = error as Error;
+                });
+                if (producerError) {
+                    clearInterval(processInterval);
+                    clearInterval(produceInterval);
+                    reject(producerError);
+                    return;
+                }
+                if (this.isComplete() && this.queue.length === 0 && this.observation_pointer >= this.sort_subject_length) {
+                    clearInterval(processInterval);
+                    clearInterval(produceInterval);
+                    resolve();
+                }
+            }, 1000 / this.frequency);
+
+            const produceInterval = setInterval(() => {
+                this.publish_one_observation().catch((error) => {
+                    producerError = error as Error;
+                });
+            }, 1000 / this.frequency_buffer);
+        });
+    }
+
     merge_sort(array: string[], store: any): string[] {
         if (array.length <= 1) {
             return array;
@@ -263,13 +235,6 @@ export class PublishObservations {
         return this.merge(left, right, store);
     }
 
-    /**
-     * Merge function for the merge sort.
-     * @param {string[]} array_one - The first array to merge.
-     * @param {string[]} array_two - The second array to merge.
-     * @param {any} store - The store to use.
-     * @returns {string[]} - The merged array.
-     */
     merge(array_one: string[], array_two: string[], store: any): string[] {
         const merged: string[] = [];
         let i: number = 0;
@@ -302,107 +267,60 @@ export class PublishObservations {
         return merged;
     }
 
-    /**
-     * Extracts the inbox from the LDES stream.
-     * @returns {string} - The location of the inbox.
-     */
-    async get_inbox(ldes_location: string) {
-        const inbox = await this.extract_container_to_publish(ldes_location);
-        if (inbox) {
-            return inbox;
-        }
-        else {
-            throw new Error("The inbox could not be extracted.");
-        }
-    }
-
-    /**
-     * Extracts the container to publish from the LDES stream.
-     * @param {string} ldes_stream_location - The location of the LDES stream.
-     * @returns {string} - The location of the container to publish. 
-     */
-    async extract_container_to_publish(ldes_stream_location: string) {
+    private async resolveLdesInbox(ldesLocation: string, treePath: string): Promise<string> {
+        const ldes_stream = new LDESinLDP(ldesLocation, this.communication);
+        await ldes_stream.initialise({ treePath });
         const store = new N3.Store();
-        try {
-            const response = await axios.get(ldes_stream_location);
-            if (response) {
-                await parser.parse(response.data, (error: any, quad: any) => {
-                    if (error) {
-                        console.error(error);
-                        throw new Error("Error while parsing LDES stream.");
-                    }
-                    if (quad) {
-                        store.addQuad(quad);
-                    }
-                });
-                const inbox = store.getQuads(null, 'http://www.w3.org/ns/ldp#inbox', null)[0].object.value;
-                return ldes_stream_location + inbox;
+        const response = await axios.get(ldesLocation);
+        await parser.parse(response.data, (error: any, quad: any) => {
+            if (error) {
+                throw new Error(`Error while parsing LDES stream ${ldesLocation}: ${error.message}`);
             }
-            else {
-                throw new Error("The response object is empty.");
+            if (quad) {
+                store.addQuad(quad);
             }
-        } catch (error) {
-            console.error(error);
+        });
+        const inbox = store.getQuads(null, 'http://www.w3.org/ns/ldp#inbox', null)[0]?.object?.value;
+        if (!inbox) {
+            throw new Error(`The inbox could not be extracted for ${ldesLocation}.`);
         }
-    }
-
-    async check_if_ldes_stream_exists(ldes_stream_location: string) {
-        try {
-            const response = await axios.get(ldes_stream_location);
-            if (response.status === 200) {
-                return true;
-            }
-            else {
-                return false;
-            }
-        } catch (error) {
-            console.error(error);
-            return false;
-        }
+        return `${ldesLocation}${inbox}`;
     }
 
     async post_with_retry(container: string, data: string, headers: Headers, retries: number, backoff: number): Promise<void> {
         for (let attempt = 1; attempt <= retries; attempt++) {
             try {
-                await this.uma_fetcher.fetch(container, {
+                const response = await this.uma_fetcher.fetch(container, {
                     method: 'POST',
                     body: data,
                     headers: headers,
-                }).then((response) => {
-                    console.log(response.status);
-                    if (response.status >= 200 && response.status < 300) {
-                        this.number_of_post++;
-                        fs.appendFileSync('replayer-log.csv', `${Date.now()},${this.number_of_post},${container},${data}\n`, { flag: 'a' });
-                        console.log(`Successfully posted to ${container} on attempt ${attempt}`);
-                    } else {
-                        throw new Error(`Failed to post to ${container}: ${response.status}`);
-                    }
                 });
-
-                console.log(`Successfully posted to ${container} on attempt ${attempt}`);
-                return;
+                if (response.status >= 200 && response.status < 300) {
+                    this.number_of_post++;
+                    fs.appendFileSync('replayer-log.csv', `${Date.now()},${this.number_of_post},${container},${data}\n`, { flag: 'a' });
+                    return;
+                }
+                throw new Error(`Failed to post to ${container}: ${response.status}`);
             } catch (error) {
-                console.error(`Attempt ${attempt} failed: ${error}`);
                 if (attempt < retries) {
                     const delay = backoff * Math.pow(2, attempt - 1);
-                    console.log(`Retrying in ${delay} ms`);
                     await new Promise((resolve) => setTimeout(resolve, delay));
-                }
-                else {
-                    console.error(`Failed to post to ${container} after ${retries} attempts.`);
+                } else {
                     throw error;
                 }
             }
         }
     }
 
-
-    public async authorizeFetch(containers_to_publish: string[]) {
-        await Promise.all(
-            containers_to_publish.map(container =>
-                this.uma_fetcher.preAuthorize(container)
-            )
-        );
+    public async authorizeFetch(container_to_publish: string) {
+        await this.uma_fetcher.preAuthorize(container_to_publish);
     }
 
+    private assertQueueItemInvariant(item: QueueItem): void {
+        if (item.stream_location !== this.stream.location || item.container !== this.container_to_publish) {
+            throw new Error(
+                `Queue item invariant violated: expected (${this.stream.location}, ${this.container_to_publish}) but got (${item.stream_location}, ${item.container})`
+            );
+        }
+    }
 }

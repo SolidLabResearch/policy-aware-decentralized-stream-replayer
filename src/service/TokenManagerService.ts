@@ -7,6 +7,10 @@ export class TokenManagerService {
         this.containerTokens = new Map();
     }
 
+    /**
+     * Global process-wide singleton used by all fetchers/replayers.
+     * Cache keys are exact container URLs, so token state is shared only for matching URLs.
+     */
     public static getInstance(): TokenManagerService {
         if (!TokenManagerService.instance) {
             TokenManagerService.instance = new TokenManagerService();
@@ -31,7 +35,8 @@ export class TokenManagerService {
     }
 
     /**
-     * Set access token info for a specific container
+     * Set access token info for a specific container.
+     * Existing entries are intentionally preserved to keep first-issued token stable during a replay run.
      */
     setAccessToken(containerUrl: string, access_token: string, token_type: string): void {
         if (!this.containerTokens.has(containerUrl)) {
