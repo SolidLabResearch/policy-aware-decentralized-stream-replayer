@@ -9,6 +9,9 @@ import { StreamConfig } from '../config/types';
 const { DataFactory } = N3;
 const { namedNode, literal } = DataFactory;
 const parser = new N3.Parser();
+const SAREF_HAS_TIMESTAMP = 'https://saref.etsi.org/core/hasTimestamp';
+const DCTERMS_ISSUED = 'http://purl.org/dc/terms/issued';
+const XSD_DATETIME = 'http://www.w3.org/2001/XMLSchema#dateTime';
 
 interface QueueItem {
     stream_location: string;
@@ -85,6 +88,7 @@ export class PublishObservations {
     public async initialize() {
         await this.authorizeFetch(this.stream.location);
         await this.load_dataset(this.file_location);
+        this.normalizeAndValidateDataset();
 
         if (this.is_ldes) {
             this.container_to_publish = await this.inboxResolver(this.stream.location, this.tree_path);
@@ -134,11 +138,12 @@ export class PublishObservations {
 
         const observation = JSON.stringify(currentSubject);
         const observation_object = JSON.parse(observation);
-        this.store.removeQuads(this.store.getQuads(namedNode(observation_object), namedNode('https://saref.etsi.org/core/hasTimestamp'), null, null));
+        this.store.removeQuads(this.store.getQuads(namedNode(observation_object), namedNode(SAREF_HAS_TIMESTAMP), null, null));
         const time_now = new Date().toISOString();
-        this.store.addQuad(namedNode(observation_object), namedNode('https://saref.etsi.org/core/hasTimestamp'), literal(time_now));
+        this.store.addQuad(namedNode(observation_object), namedNode(SAREF_HAS_TIMESTAMP), literal(time_now, namedNode(XSD_DATETIME)));
         const store_observation = new N3.Store(this.store.getQuads(namedNode(observation_object), null, null, null));
         const store_observation_string = storeToString(store_observation);
+        this.validateObservationPayload(store_observation_string, observation_object);
 
         if (store_observation_string) {
             const headers: Headers = new Headers({
@@ -241,8 +246,8 @@ export class PublishObservations {
         let j: number = 0;
 
         while (i < array_one.length && j < array_two.length) {
-            const timestamp_one = store.getObjects(namedNode(array_one[i]).id, namedNode('https://saref.etsi.org/core/hasTimestamp', null));
-            const timestamp_two = store.getObjects(namedNode(array_two[j]).id, namedNode('https://saref.etsi.org/core/hasTimestamp', null));
+            const timestamp_one = store.getObjects(namedNode(array_one[i]).id, namedNode(SAREF_HAS_TIMESTAMP, null));
+            const timestamp_two = store.getObjects(namedNode(array_two[j]).id, namedNode(SAREF_HAS_TIMESTAMP, null));
 
             if (timestamp_one > timestamp_two) {
                 merged.push(array_one[i]);
@@ -322,5 +327,69 @@ export class PublishObservations {
                 `Queue item invariant violated: expected (${this.stream.location}, ${this.container_to_publish}) but got (${item.stream_location}, ${item.container})`
             );
         }
+    }
+
+    private normalizeAndValidateDataset(): void {
+        const observationSubjects = new Set<string>();
+        for (const quad of this.store.match(null, 'https://saref.etsi.org/core/measurementMadeBy', null)) {
+            observationSubjects.add(quad.subject.id);
+        }
+
+        observationSubjects.forEach((subjectId) => {
+            const subjectNode = namedNode(subjectId);
+            const sarefTimestamps = this.store.getQuads(subjectNode, namedNode(SAREF_HAS_TIMESTAMP), null, null);
+            const issuedTimestamps = this.store.getQuads(subjectNode, namedNode(DCTERMS_ISSUED), null, null);
+
+            if (sarefTimestamps.length === 0 && issuedTimestamps.length === 0) {
+                throw new Error(`Invalid benchmark event ${subjectId}: missing ${SAREF_HAS_TIMESTAMP}`);
+            }
+
+            const selected = sarefTimestamps[0] ?? issuedTimestamps[0];
+            const normalized = this.normalizeTimestamp(selected.object.value, subjectId);
+
+            this.store.removeQuads([...sarefTimestamps, ...issuedTimestamps]);
+            this.store.addQuad(subjectNode, namedNode(SAREF_HAS_TIMESTAMP), literal(normalized, namedNode(XSD_DATETIME)));
+        });
+    }
+
+    private normalizeTimestamp(rawTimestamp: string, subjectId: string): string {
+        if (typeof rawTimestamp !== 'string' || rawTimestamp.trim() === '') {
+            throw new Error(`Invalid benchmark event ${subjectId}: timestamp is empty`);
+        }
+        const timestamp = rawTimestamp.trim();
+        if (timestamp.endsWith('NZ')) {
+            throw new Error(`Invalid benchmark event ${subjectId}: timestamp must end with Z, got ${timestamp}`);
+        }
+
+        const parsedMs = Date.parse(timestamp);
+        if (Number.isNaN(parsedMs)) {
+            throw new Error(`Invalid benchmark event ${subjectId}: timestamp is not parseable (${timestamp})`);
+        }
+
+        const normalized = new Date(parsedMs).toISOString();
+        if (!normalized.endsWith('Z')) {
+            throw new Error(`Invalid benchmark event ${subjectId}: normalized timestamp must end with Z, got ${normalized}`);
+        }
+        return normalized;
+    }
+
+    private validateObservationPayload(payload: string, subjectId: string): void {
+        const dataset = this.storeFromString(payload);
+        const subjectNode = namedNode(subjectId);
+        const timestamp = dataset.getQuads(subjectNode, namedNode(SAREF_HAS_TIMESTAMP), null, null)[0]?.object?.value;
+        if (!timestamp) {
+            throw new Error(`Invalid benchmark event ${subjectId}: payload missing ${SAREF_HAS_TIMESTAMP}`);
+        }
+        if (Number.isNaN(Date.parse(timestamp))) {
+            throw new Error(`Invalid benchmark event ${subjectId}: payload timestamp is not parseable (${timestamp})`);
+        }
+    }
+
+    private storeFromString(input: string): any {
+        const localParser = new N3.Parser();
+        const localStore = new N3.Store();
+        const quads = localParser.parse(input);
+        localStore.addQuads(quads);
+        return localStore;
     }
 }

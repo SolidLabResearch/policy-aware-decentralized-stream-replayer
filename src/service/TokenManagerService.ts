@@ -35,15 +35,11 @@ export class TokenManagerService {
     }
 
     /**
-     * Set access token info for a specific container.
-     * Existing entries are intentionally preserved to keep first-issued token stable during a replay run.
+     * Set or refresh access token info for a specific container.
+     * UMA tokens can be rejected/rotated during a long replay, so replacement must be allowed.
      */
     setAccessToken(containerUrl: string, access_token: string, token_type: string): void {
-        if (!this.containerTokens.has(containerUrl)) {
-            this.containerTokens.set(containerUrl, { access_token, token_type });
-        } else {
-            console.error(`Access token already set for container: ${containerUrl}`);
-        }
+        this.containerTokens.set(containerUrl, { access_token, token_type });
     }
 
     /**

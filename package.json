@@ -31,6 +31,7 @@
         "@treecg/versionawareldesinldp": "^0.3.0",
         "axios": "^1.6.8",
         "commander": "^12.1.0",
-        "n3": "^1.17.3"
+        "n3": "^1.17.3",
+        "rsp-js": "file:../../RSP-JS"
     }
 }

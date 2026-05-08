@@ -1,9 +1,9 @@
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
+import { ReplayConfig } from '../config/types';
 import { PublishObservations } from './PublishObservations';
 import { ReplayOrchestrator, ReplayPartialFailureError } from './ReplayOrchestrator';
-import { ReplayConfig } from '../config/types';
 
 function createDatasetFile(dir: string, fileName: string, obsName: string): string {
     const filePath = path.join(dir, fileName);
@@ -21,6 +21,12 @@ function createDatasetFileWithObservations(dir: string, fileName: string, obsNam
         `<http://example.org/${obsName}> <https://saref.etsi.org/core/measurementMadeBy> <http://example.org/sensor-${obsName}> .`,
         `<http://example.org/${obsName}> <https://saref.etsi.org/core/hasTimestamp> "2024-01-01T00:00:00.000Z" .`
     ]));
+    fs.writeFileSync(filePath, `${lines.join('\n')}\n`);
+    return filePath;
+}
+
+function createDatasetFromLines(dir: string, fileName: string, lines: string[]): string {
+    const filePath = path.join(dir, fileName);
     fs.writeFileSync(filePath, `${lines.join('\n')}\n`);
     return filePath;
 }
@@ -149,6 +155,47 @@ describe('PublishObservations per-stream behavior', () => {
         );
 
         await expect(replayer.replay_observations()).rejects.toThrow(/Unable to read dataset/);
+    });
+
+    test('maps dcterms:issued to saref:hasTimestamp before publish', async () => {
+        const file = createDatasetFromLines(tmpDir, 'issued-only.nt', [
+            '<http://example.org/obs-issued> <https://saref.etsi.org/core/measurementMadeBy> <http://example.org/sensor-issued> .',
+            '<http://example.org/obs-issued> <http://purl.org/dc/terms/issued> "2026-04-21T07:06:47.669Z"^^<http://www.w3.org/2001/XMLSchema#dateTime> .'
+        ]);
+        const fetcher = createFetcher();
+        const replayer = new PublishObservations(
+            { location: 'http://localhost:3000/alice/acc-x/', file_location: file },
+            100,
+            100,
+            false,
+            'https://saref.etsi.org/core/hasTimestamp',
+            { umaFetcher: fetcher }
+        );
+
+        await replayer.replay_observations();
+
+        const call = (fetcher.fetch as jest.Mock).mock.calls[0] as [string, { body: string }];
+        expect(call[1].body).toContain('<https://saref.etsi.org/core/hasTimestamp>');
+        expect(call[1].body).not.toContain('<http://purl.org/dc/terms/issued>');
+    });
+
+    test('rejects invalid timestamp lexical form before replay starts', async () => {
+        const file = createDatasetFromLines(tmpDir, 'invalid-ts.nt', [
+            '<http://example.org/obs-invalid> <https://saref.etsi.org/core/measurementMadeBy> <http://example.org/sensor-invalid> .',
+            '<http://example.org/obs-invalid> <https://saref.etsi.org/core/hasTimestamp> "2026-04-21T07:06:47.669NZ"^^<http://www.w3.org/2001/XMLSchema#dateTime> .'
+        ]);
+        const fetcher = createFetcher();
+        const replayer = new PublishObservations(
+            { location: 'http://localhost:3000/alice/acc-x/', file_location: file },
+            100,
+            100,
+            false,
+            'https://saref.etsi.org/core/hasTimestamp',
+            { umaFetcher: fetcher }
+        );
+
+        await expect(replayer.replay_observations()).rejects.toThrow(/timestamp must end with Z/);
+        expect(fetcher.fetch).not.toHaveBeenCalled();
     });
 
     test('queue items retain stream/location ownership and completion works with multiple streams', async () => {
